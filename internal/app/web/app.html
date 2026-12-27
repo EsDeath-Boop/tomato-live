@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tomato Live — tracking demo</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#262b36; --ink:#e7eaf0; --dim:#8b93a7;
+    --accent:#ff5436; --ok:#3fb950; --warn:#d29922; --blue:#4493f8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.5 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;
+       background:var(--bg);color:var(--ink);height:100vh;display:flex;flex-direction:column}
+  header{padding:12px 18px;border-bottom:1px solid var(--line);display:flex;
+         align-items:center;gap:14px;flex-wrap:wrap}
+  h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.2px}
+  h1 span{color:var(--accent)}
+  .sub{color:var(--dim);font-size:12px}
+  button{background:var(--accent);color:#fff;border:0;border-radius:6px;
+         padding:8px 15px;font-size:13px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--ink);font-weight:500}
+  main{flex:1;display:grid;grid-template-columns:1fr 380px;min-height:0}
+  #map{height:100%;background:#1b1f27}
+  /* OSM tiles are light; invert them to sit in the dark theme. Markers are
+     drawn outside the tile pane, so they keep their real colours. */
+  .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9)}
+  .leaflet-control-attribution{background:rgba(23,26,33,.85)!important;color:var(--dim)!important;font-size:10px}
+  .leaflet-control-attribution a{color:var(--blue)!important}
+  aside{border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+  .block{padding:14px 16px;border-bottom:1px solid var(--line)}
+  .label{font-size:10px;text-transform:uppercase;letter-spacing:.09em;color:var(--dim);
+         margin-bottom:7px;font-weight:600}
+  .stat{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:3px 0}
+  .stat b{font-weight:600;font-variant-numeric:tabular-nums}
+  .pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:11px;
+        font-weight:700;letter-spacing:.04em;background:#20242e;color:var(--dim)}
+  .pill.READY{background:#3d2a08;color:#e3b341}
+  .pill.PICKED_UP{background:#0d2f4f;color:#6cb6ff}
+  .pill.DELIVERED{background:#10301a;color:#56d364}
+  .pill.ACCEPTED,.pill.PLACED{background:#2a2f3a;color:#adbac7}
+  #log{flex:1;overflow-y:auto;padding:8px 10px;font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+  .ev{padding:5px 8px;border-left:2px solid var(--line);margin-bottom:5px;background:#13161c;
+      border-radius:0 4px 4px 0;word-break:break-word}
+  .ev .t{color:var(--dim);font-size:10px}
+  .ev .n{font-weight:700}
+  .ev[data-t="rider_location"]{border-left-color:#30363d}
+  .ev[data-t="rider_location"] .n{color:var(--dim)}
+  .ev[data-t="offer_created"]{border-left-color:var(--warn)} .ev[data-t="offer_created"] .n{color:var(--warn)}
+  .ev[data-t="offer_expired"]{border-left-color:#f85149} .ev[data-t="offer_expired"] .n{color:#f85149}
+  .ev[data-t="rider_assigned"]{border-left-color:var(--blue)} .ev[data-t="rider_assigned"] .n{color:var(--blue)}
+  .ev[data-t="status_changed"]{border-left-color:var(--ok)} .ev[data-t="status_changed"] .n{color:var(--ok)}
+  .ev[data-t="eta_updated"]{border-left-color:#8957e5} .ev[data-t="eta_updated"] .n{color:#a371f7}
+  .ev[data-t="snapshot"]{border-left-color:var(--accent)} .ev[data-t="snapshot"] .n{color:var(--accent)}
+  .marker{border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 2px rgba(0,0,0,.5)}
+  .m-rest{background:var(--accent)} .m-drop{background:var(--ok)} .m-rider{background:var(--blue)}
+  .m-idle{background:#484f5c}
+  a{color:var(--blue)}
+  code{background:#20242e;padding:1px 5px;border-radius:4px;font-size:11.5px}
+  .empty{color:var(--dim);padding:18px 16px;font-size:12.5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Tomato <span>Live</span></h1>
+  <span class="sub">dispatch &amp; tracking demo</span>
+  <button id="go">Start live delivery</button>
+  <button id="reset" class="ghost" style="display:none">New delivery</button>
+  <span class="sub" style="margin-left:auto">
+    <a href="/docs">API docs</a> · <a href="/health">health</a>
+  </span>
+</header>
+
+<main>
+  <div id="map"></div>
+  <aside>
+    <div class="block">
+      <div class="label">Order</div>
+      <div class="stat"><span>Status</span><span id="status" class="pill">—</span></div>
+      <div class="stat"><span>ETA</span><b id="eta">—</b></div>
+      <div class="stat"><span>Rider</span><b id="rider">unassigned</b></div>
+      <div class="stat"><span>Distance left</span><b id="dist">—</b></div>
+      <div class="stat"><span>Total</span><b id="total">—</b></div>
+      <div class="stat"><span>Order id</span><b id="oid" style="font:11px ui-monospace">—</b></div>
+    </div>
+    <div class="block">
+      <div class="label">Live event stream (SSE)</div>
+      <div class="sub" style="font-size:11.5px">
+        <code>GET /api/orders/:id/track</code>
+      </div>
+    </div>
+    <div id="log"><div class="empty">
+      Press <b>Start live delivery</b>. The page creates a paid, kitchen-ready
+      order through the test hook, then drives real riders against the real API:
+      they poll for offers, one accepts, and it pings its position every two
+      seconds. Everything in this panel arrives over the order's SSE stream.
+    </div></div>
+  </aside>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let map, layer, es, state = {};
+
+function initMap(c){
+  if(map){ map.remove(); }
+  map = L.map('map',{zoomControl:true}).setView([c.lat,c.lng],14);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    {maxZoom:19, attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+  layer = L.layerGroup().addTo(map);
+}
+function dot(cls,size){
+  return L.divIcon({className:'', html:`<div class="marker ${cls}" style="width:${size}px;height:${size}px"></div>`,
+                    iconSize:[size,size], iconAnchor:[size/2,size/2]});
+}
+function log(type,data){
+  const box = $('log');
+  if(box.querySelector('.empty')) box.innerHTML='';
+  const d = document.createElement('div');
+  d.className='ev'; d.dataset.t=type;
+  const t = new Date().toLocaleTimeString();
+  d.innerHTML = `<span class="n">${type}</span> <span class="t">${t}</span><br>${
+    data===undefined?'':escapeHtml(JSON.stringify(data))}`;
+  box.prepend(d);
+  while(box.children.length>120) box.lastChild.remove();
+}
+function escapeHtml(s){ return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+const km = (a,b)=>{const R=6371,r=x=>x*Math.PI/180;
+  const dLat=r(b.lat-a.lat),dLng=r(b.lng-a.lng);
+  const h=Math.sin(dLat/2)**2+Math.cos(r(a.lat))*Math.cos(r(b.lat))*Math.sin(dLng/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));};
+const api=(p,o={})=>fetch(p,o).then(async r=>{
+  const b=await r.text(); let j=null; try{j=JSON.parse(b)}catch{}
+  if(!r.ok) throw new Error((j&&j.error&&j.error.code)||r.status); return j;});
+
+$('go').onclick = start;
+$('reset').onclick = () => location.reload();
+
+async function start(){
+  $('go').disabled = true; $('go').textContent = 'Setting up…';
+  try{
+    const s = await api('/api/eval/scenario',{method:'POST',
+      headers:{'content-type':'application/json'},
+      body:JSON.stringify({riders:4})});
+    state = s;
+    $('oid').textContent = s.order_id.slice(0,8);
+    $('total').textContent = '₹' + s.total.toFixed(2);
+    initMap(s.restaurant);
+
+    L.marker([s.restaurant.lat,s.restaurant.lng],{icon:dot('m-rest',14)})
+      .addTo(layer).bindTooltip('Restaurant',{permanent:false});
+    L.marker([s.dropoff.lat,s.dropoff.lng],{icon:dot('m-drop',14)})
+      .addTo(layer).bindTooltip('Drop-off',{permanent:false});
+    state.markers = {};
+    map.fitBounds(L.latLngBounds(
+      [[s.restaurant.lat,s.restaurant.lng],[s.dropoff.lat,s.dropoff.lng]]).pad(0.35));
+
+    subscribe(s.order_id, s.customer_token);
+    $('go').textContent = 'Running…';
+    $('reset').style.display='inline-block';
+    driveRiders();
+  }catch(e){
+    log('error',{message:String(e.message||e)});
+    $('go').disabled=false; $('go').textContent='Start live delivery';
+  }
+}
+
+function subscribe(orderID, token){
+  // EventSource cannot set headers, so the API also accepts ?token=
+  es = new EventSource(`/api/orders/${orderID}/track?token=${encodeURIComponent(token)}`);
+  ['snapshot','status_changed','offer_created','offer_expired','rider_assigned',
+   'rider_location','eta_updated','dispatch_failed','stream_closed']
+    .forEach(name => es.addEventListener(name, e => {
+      let p={}; try{p=JSON.parse(e.data)}catch{}
+      handle(name, p.data||{});
+    }));
+  es.onerror = () => log('stream',{state:'reconnecting'});
+}
+
+function handle(type, d){
+  log(type, d);
+  if(d.status){ setStatus(d.status); }
+  if(type==='eta_updated' || d.eta_minutes!==undefined){
+    const m = d.eta_minutes; if(m!==undefined) $('eta').textContent = m.toFixed(0)+' min';
+  }
+  if(type==='rider_assigned' || d.rider_id){
+    if(d.rider_id){ $('rider').textContent = d.rider_id.slice(0,8); state.assigned = d.rider_id; }
+  }
+  if(type==='rider_location'){ moveRider(d.rider_id, d.lat, d.lng, true); }
+  if(type==='snapshot' && d.rider_location){
+    moveRider(d.rider_id||'snapshot', d.rider_location.lat, d.rider_location.lng, true);
+  }
+  if(type==='stream_closed'){
+    // The server is done with this order; without closing, EventSource would
+    // reconnect every few seconds for the life of the tab.
+    $('go').textContent = 'Delivered';
+    if(es){ es.close(); es = null; }
+  }
+}
+
+function setStatus(s){
+  const el=$('status'); el.textContent=s; el.className='pill '+s;
+}
+
+function moveRider(id, lat, lng, active){
+  if(lat===undefined||lng===undefined) return;
+  if(!state.markers[id]){
+    state.markers[id] = L.marker([lat,lng],{icon:dot(active?'m-rider':'m-idle',active?13:9)})
+      .addTo(layer).bindTooltip('Rider '+String(id).slice(0,6));
+  } else {
+    state.markers[id].setLatLng([lat,lng]);
+    state.markers[id].setIcon(dot(active?'m-rider':'m-idle',active?13:9));
+  }
+  if(active && state.dropoff){
+    $('dist').textContent = km({lat,lng},state.dropoff).toFixed(2)+' km';
+  }
+}
+
+// Drive the riders against the real API: poll offers, accept, then walk the
+// route sending location pings. Nothing here is simulated server-side.
+async function driveRiders(){
+  const riders = state.riders;
+  let mine = null;
+
+  for(let tick=0; tick<120 && !mine; tick++){
+    for(const r of riders){
+      try{
+        const o = await api(`/api/riders/${r.id}/offers`,
+          {headers:{authorization:'Bearer '+r.token}});
+        const match = (o.offers||[]).find(x=>x.order_id===state.order_id);
+        if(match){
+          await api(`/api/riders/${r.id}/offers/${match.offer_id}/accept`,
+            {method:'POST',headers:{authorization:'Bearer '+r.token}});
+          mine = r; break;
+        }
+      }catch(e){ /* 409 means someone else won the race: keep looking */ }
+    }
+    if(!mine) await sleep(900);
+  }
+  if(!mine){ log('demo',{note:'no offer accepted within the window'}); return; }
+
+  await walk(mine, state.restaurant, 7);
+  await api(`/api/orders/${state.order_id}/status`,{method:'POST',
+    headers:{authorization:'Bearer '+mine.token,'content-type':'application/json'},
+    body:JSON.stringify({status:'PICKED_UP'})});
+  await walk(mine, state.dropoff, 12);
+  await api(`/api/orders/${state.order_id}/status`,{method:'POST',
+    headers:{authorization:'Bearer '+mine.token,'content-type':'application/json'},
+    body:JSON.stringify({status:'DELIVERED'})});
+}
+
+async function walk(rider, to, steps){
+  let pos = state.markers[rider.id]
+    ? {lat:state.markers[rider.id].getLatLng().lat, lng:state.markers[rider.id].getLatLng().lng}
+    : {lat:state.restaurant.lat, lng:state.restaurant.lng};
+  for(let i=1;i<=steps;i++){
+    const lat = pos.lat + (to.lat-pos.lat)*(i/steps);
+    const lng = pos.lng + (to.lng-pos.lng)*(i/steps);
+    try{
+      await api(`/api/riders/${rider.id}/location`,{method:'POST',
+        headers:{authorization:'Bearer '+rider.token,'content-type':'application/json'},
+        body:JSON.stringify({lat,lng,speed_kmh:20+Math.random()*10})});
+    }catch(e){}
+    await sleep(2000);
+  }
+}
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+</script>
+</body>
+</html>

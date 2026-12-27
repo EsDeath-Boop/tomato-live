@@ -1,0 +1,485 @@
+openapi: 3.0.3
+info:
+  title: Tomato Live — order dispatch and live tracking
+  version: "1.0.0"
+  description: |
+    Order API, asynchronous dispatch worker, rider location ingestion and an SSE
+    tracking gateway.
+
+    **Auth** — every protected route takes `Authorization: Bearer <jwt>`.
+    The SSE route also accepts `?token=<jwt>`, because the browser `EventSource`
+    API cannot set headers.
+
+    **Errors** — one shape everywhere:
+    `{"error":{"code":"...","message":"...","details":[...],"request_id":"..."}}`
+
+servers:
+  - url: /
+tags:
+  - name: auth
+  - name: orders
+  - name: riders
+  - name: payments
+  - name: support
+  - name: eval
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: ORDER_INVALID_TRANSITION }
+            message: { type: string }
+            details:
+              type: array
+              items: { type: string }
+            request_id: { type: string }
+    LatLng:
+      type: object
+      required: [lat, lng]
+      properties:
+        lat: { type: number, format: double, example: 12.9716 }
+        lng: { type: number, format: double, example: 77.5946 }
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED]
+        total: { type: number, format: double }
+        customer_id: { type: string, format: uuid }
+        restaurant_id: { type: string, format: uuid }
+        rider_id: { type: string, format: uuid, nullable: true }
+        payment_status:
+          type: string
+          enum: [PENDING, PAID, FAILED, MISMATCH]
+        dispatch_state:
+          type: string
+          enum: [IDLE, SEARCHING, ASSIGNED, FAILED]
+        items: { type: array, items: { type: object } }
+        dropoff: { $ref: '#/components/schemas/LatLng' }
+        eta_minutes: { type: number, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [auth]
+      security: []
+      summary: Liveness and dependency check
+      responses:
+        "200": { description: Service and dependencies are up }
+        "503": { description: Postgres or Redis is unreachable }
+
+  /api/auth/register:
+    post:
+      tags: [auth]
+      security: []
+      summary: Create an account and receive a JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, role]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8 }
+                role: { type: string, enum: [customer, restaurant, rider, admin] }
+                name: { type: string }
+                lat: { type: number, description: required for role=restaurant }
+                lng: { type: number, description: required for role=restaurant }
+                capacity: { type: integer, description: "role=rider, default 2" }
+      responses:
+        "201": { description: Account created }
+        "400": { description: Validation failed, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: Email already registered }
+
+  /api/auth/login:
+    post:
+      tags: [auth]
+      security: []
+      summary: Exchange email and password for a JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+      responses:
+        "200": { description: Token issued }
+        "401": { description: Bad credentials }
+
+  /api/orders:
+    post:
+      tags: [orders]
+      summary: Place an order (customer only, idempotent)
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string }
+          description: |
+            Replaying the same key with the same body returns the original
+            response and sets `Idempotent-Replay: true`. The same key with a
+            different body is rejected with 409 IDEMPOTENCY_KEY_REUSED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [restaurant_id, items, dropoff]
+              properties:
+                restaurant_id: { type: string, format: uuid }
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, qty, price]
+                    properties:
+                      name: { type: string }
+                      qty: { type: integer, minimum: 1 }
+                      price: { type: number }
+                dropoff: { $ref: '#/components/schemas/LatLng' }
+                dropoff_address: { type: string }
+      responses:
+        "201": { description: Order placed, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        "400": { description: Validation failed or Idempotency-Key missing }
+        "409": { description: Idempotency key reused with a different body }
+    get:
+      tags: [orders]
+      summary: List orders visible to the caller
+      responses:
+        "200": { description: Orders }
+
+  /api/orders/{id}:
+    get:
+      tags: [orders]
+      summary: Fetch one order, with a live ETA
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Order, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        "404": { description: Not found, or not visible to this caller }
+
+  /api/orders/{id}/status:
+    post:
+      tags: [orders]
+      summary: Move an order through the state machine
+      description: |
+        Legal transitions only:
+        `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`.
+
+        * `ACCEPTED` requires `payment_status = PAID` (409 PAYMENT_REQUIRED otherwise).
+        * The customer or the restaurant may cancel from PLACED or ACCEPTED.
+        * From READY only an admin may cancel; after PICKED_UP nobody may.
+        * Re-sending the status an order already has is a successful no-op.
+        * `READY` is what enqueues the order for dispatch.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED]
+                reason: { type: string }
+      responses:
+        "200": { description: Updated order }
+        "403": { description: This role may not make that transition }
+        "409": { description: ORDER_INVALID_TRANSITION or PAYMENT_REQUIRED }
+
+  /api/orders/{id}/track:
+    get:
+      tags: [orders]
+      summary: Server-Sent Events stream for live tracking
+      description: |
+        `text/event-stream`. Event types:
+
+        | event | when | data |
+        |---|---|---|
+        | `snapshot` | on connect | status, rider location, ETA |
+        | `status_changed` | any transition | status, from |
+        | `offer_created` | a rider is offered the order | offer_id, rider_id, distance_m |
+        | `offer_expired` | the 30s window lapsed | offer_id, rider_id |
+        | `rider_assigned` | a rider accepted | rider_id |
+        | `rider_location` | every rider ping | lat, lng, speed_kmh |
+        | `eta_updated` | ETA moved by ≥1 minute | eta_minutes |
+        | `dispatch_failed` | no rider found after all tries | attempts, reason |
+        | `stream_closed` | order reached DELIVERED or CANCELLED | reason |
+
+        A `: heartbeat` comment is sent every 15 seconds.
+        Authenticate with the header or `?token=<jwt>`.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: token, schema: { type: string }, description: JWT, for EventSource clients }
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+
+  /api/orders/{id}/events:
+    get:
+      tags: [orders]
+      summary: The order's recorded timeline
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Events }
+
+  /api/riders/{id}/location:
+    post:
+      tags: [riders]
+      summary: Report a rider position (every ~5 seconds)
+      description: |
+        Accepts one ping, or an array of up to 100 for a backlog flush.
+        Writes go to Redis (GEO + a 60 second presence key) and are batched into
+        Postgres by the worker. A rider silent for 60 seconds is offline and
+        will not be offered orders.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [lat, lng]
+                  properties:
+                    lat: { type: number }
+                    lng: { type: number }
+                    speed_kmh: { type: number }
+                    heading: { type: number }
+                    recorded_at: { type: string, format: date-time }
+                - type: array
+                  items: { type: object }
+      responses:
+        "202": { description: Accepted }
+        "403": { description: A rider may only report their own location }
+
+  /api/riders/{id}/offers:
+    get:
+      tags: [riders]
+      summary: Live offers for this rider
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Offers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  offers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        offer_id: { type: string, format: uuid }
+                        order_id: { type: string, format: uuid }
+                        expires_at: { type: string, format: date-time }
+                        distance_m: { type: number }
+
+  /api/riders/{id}/offers/{offerId}/accept:
+    post:
+      tags: [riders]
+      summary: Accept an offer
+      description: |
+        Succeeds for exactly one rider per order. Returns
+        409 `OFFER_EXPIRED` when the 30 second window has passed or the order has
+        already moved on, 409 `RIDER_AT_CAPACITY` when the rider is full, and
+        409 `ORDER_ALREADY_ASSIGNED` when another rider won the race.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: offerId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Assigned }
+        "404": { description: No such offer for this rider }
+        "409": { description: OFFER_EXPIRED, RIDER_AT_CAPACITY or ORDER_ALREADY_ASSIGNED }
+
+  /api/riders/{id}/offers/{offerId}/decline:
+    post:
+      tags: [riders]
+      summary: Decline an offer so dispatch moves on immediately
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: offerId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Declined }
+        "409": { description: Offer is no longer open }
+
+  /api/payments/webhook:
+    post:
+      tags: [payments]
+      security: []
+      summary: Signed provider webhook
+      description: |
+        Header `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`.
+
+        Rejected when the signature does not match the raw bytes, when the
+        timestamp is outside the 300 second window (replay), or when the header
+        is malformed. Repeating a valid event is a no-op: `event_id` is a
+        primary key. A `payment.succeeded` for the right amount marks the order
+        paid and moves it from PLACED to ACCEPTED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, type, data]
+              properties:
+                id: { type: string }
+                type: { type: string, example: payment.succeeded }
+                data:
+                  type: object
+                  properties:
+                    order_id: { type: string, format: uuid }
+                    amount: { type: number }
+      responses:
+        "200": { description: Processed, ignored, or already processed }
+        "400": { description: WEBHOOK_SIGNATURE_INVALID, WEBHOOK_SIGNATURE_MISSING, WEBHOOK_SIGNATURE_MALFORMED or WEBHOOK_TIMESTAMP_OUT_OF_TOLERANCE }
+        "404": { description: Order not found }
+
+  /api/support/ask:
+    post:
+      tags: [support]
+      summary: Grounded answer about one order
+      description: |
+        Answers "where is my order?" and "why is it late?" from tool calls
+        against real order data. The response carries `grounded_on`, the list of
+        tool calls and their results that the answer was built from. Status
+        strings are copied from the database and never generated.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [order_id, question]
+              properties:
+                order_id: { type: string, format: uuid }
+                question: { type: string, maxLength: 500 }
+      responses:
+        "200": { description: Answer with its grounding }
+        "404": { description: Order not found or not the caller's }
+
+  /api/support/classify:
+    post:
+      tags: [support]
+      summary: Classify one order's delay reason (ops)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [order_id]
+              properties:
+                order_id: { type: string, format: uuid }
+      responses:
+        "200": { description: Classification }
+
+  /api/admin/delays:
+    get:
+      tags: [support]
+      summary: Late orders grouped by delay reason (admin)
+      responses:
+        "200": { description: Report }
+
+  /api/eval/actors:
+    post:
+      tags: [eval]
+      security: []
+      summary: Create test actors (requires EVAL_MODE)
+      description: Riders are created online with a starting position near the given point.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                riders: { type: integer }
+                restaurants: { type: integer }
+                customers: { type: integer }
+                near: { $ref: '#/components/schemas/LatLng' }
+                rider_capacity: { type: integer, default: 2 }
+      responses:
+        "201":
+          description: Actors with tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  riders:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        token: { type: string }
+                        capacity: { type: integer }
+                  restaurants:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        token: { type: string }
+                  customers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        token: { type: string }
+
+  /api/eval/admin-token:
+    post:
+      tags: [eval]
+      security: []
+      summary: Mint an admin token (requires EVAL_MODE)
+      responses:
+        "201": { description: Admin token }
+
+  /api/eval/stats:
+    get:
+      tags: [eval]
+      security: []
+      summary: Counters and concurrency invariants (requires EVAL_MODE)
+      description: |
+        `invariants.all_ok` is true when no order has two accepted offers, no
+        rider is over capacity, and every rider's counter matches the orders
+        they actually hold.
+      responses:
+        "200": { description: Stats }

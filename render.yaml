@@ -1,0 +1,27 @@
+# Render blueprint. Postgres and Redis are provisioned outside Render (Neon and
+# Upstash); their URLs are set as environment variables in the dashboard.
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false          # set in the dashboard (Neon)
+      - key: REDIS_URL
+        sync: false          # set in the dashboard (Upstash)
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: EVAL_MODE
+        value: "true"
+      - key: ROLE
+        value: all
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: LOG_LEVEL
+        value: info

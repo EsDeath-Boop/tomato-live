@@ -1,0 +1,24 @@
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials*
+secrets*
+*_rsa
+*.tfvars
+
+# Build output
+/server
+/simulator
+/out
+*.test
+*.exe
+
+# Local tooling noise
+.DS_Store
+.idea/
+.vscode/
+coverage.out
